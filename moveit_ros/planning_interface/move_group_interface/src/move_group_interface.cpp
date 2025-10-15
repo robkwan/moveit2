@@ -202,13 +202,51 @@ public:
 
   ~MoveGroupInterfaceImpl()
   {
+    // Ensure no async execution remains active
+    if (is_executing_.load())
+    {
+      RCLCPP_WARN(logger_, "Canceling active async goal during destruction to avoid dangling callbacks...");
+      try
+      {
+        if (execute_action_client_)
+        {
+          execute_action_client_->async_cancel_all_goals();
+        }
+      }
+      catch (const std::exception& ex)
+      {
+        RCLCPP_ERROR(logger_, "Exception while canceling async goals: %s", ex.what());
+      }
+      catch (...)
+      {
+        RCLCPP_ERROR(logger_, "Unknown exception while canceling async goals");
+      }
+
+      is_executing_.store(false);
+    }
+
     if (constraints_init_thread_)
       constraints_init_thread_->join();
 
     callback_executor_.cancel();
+    try
+    {
+      if (node_)
+      {
+        callback_executor_.remove_node(node_);
+      }
+    }
+    catch (...)
+    {
+      //RCLCPP_WARN(logger_, "Executor node removal skipped or failed gracefully");
+    }
 
     if (callback_thread_.joinable())
       callback_thread_.join();
+      
+    // Optionally release the action client explicitly
+    execute_action_client_.reset();
+      
   }
 
   const std::shared_ptr<tf2_ros::Buffer>& getTF() const
@@ -802,42 +840,50 @@ public:
       RCLCPP_INFO_STREAM(logger_, "execute_action_client_ client/server not ready");
       return moveit::core::MoveItErrorCode::FAILURE;
     }
+    
+    is_executing_.store(true);
 
-    bool done = false;
-    rclcpp_action::ResultCode code = rclcpp_action::ResultCode::UNKNOWN;
-    std::shared_ptr<moveit_msgs::action::ExecuteTrajectory_Result> res;
-    auto send_goal_opts = rclcpp_action::Client<moveit_msgs::action::ExecuteTrajectory>::SendGoalOptions();
+    // ? Thread-safe shared state
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto result_code = std::make_shared<std::atomic<rclcpp_action::ResultCode>>(rclcpp_action::ResultCode::UNKNOWN);
+    auto result_ptr = std::make_shared<std::shared_ptr<moveit_msgs::action::ExecuteTrajectory_Result>>(nullptr);
+
+    rclcpp_action::Client<moveit_msgs::action::ExecuteTrajectory>::SendGoalOptions send_goal_opts;
 
     send_goal_opts.goal_response_callback =
-        [&](const rclcpp_action::ClientGoalHandle<moveit_msgs::action::ExecuteTrajectory>::SharedPtr& goal_handle) {
+        [done, logger = logger_](const rclcpp_action::ClientGoalHandle<moveit_msgs::action::ExecuteTrajectory>::SharedPtr& goal_handle) {
           if (!goal_handle)
           {
-            done = true;
-            RCLCPP_INFO(logger_, "Execute request rejected");
+            done->store(true);
+            RCLCPP_ERROR(logger, "Execute request rejected by action server");
           }
           else
-            RCLCPP_INFO(logger_, "Execute request accepted");
+          {
+            RCLCPP_INFO(logger, "Execute request accepted by action server");
+          }
         };
+
     send_goal_opts.result_callback =
-        [&](const rclcpp_action::ClientGoalHandle<moveit_msgs::action::ExecuteTrajectory>::WrappedResult& result) {
-          res = result.result;
-          code = result.code;
-          done = true;
+        [this, done, result_code, result_ptr, logger = logger_](const rclcpp_action::ClientGoalHandle<moveit_msgs::action::ExecuteTrajectory>::WrappedResult& result) {
+          *result_ptr = result.result;
+          result_code->store(result.code);
+          done->store(true);
+          is_executing_.store(false);  // ? Track completion
 
           switch (result.code)
           {
             case rclcpp_action::ResultCode::SUCCEEDED:
-              RCLCPP_INFO(logger_, "Execute request success!");
+              RCLCPP_INFO(logger, "ExecuteTrajectory succeeded");
               break;
             case rclcpp_action::ResultCode::ABORTED:
-              RCLCPP_INFO(logger_, "Execute request aborted");
-              return;
+              RCLCPP_WARN(logger, "ExecuteTrajectory aborted");
+              break;
             case rclcpp_action::ResultCode::CANCELED:
-              RCLCPP_INFO(logger_, "Execute request canceled");
-              return;
+              RCLCPP_WARN(logger, "ExecuteTrajectory canceled");
+              break;
             default:
-              RCLCPP_INFO(logger_, "Execute request unknown result code");
-              return;
+              RCLCPP_ERROR(logger, "ExecuteTrajectory returned unknown result code");
+              break;
           }
         };
 
@@ -845,21 +891,31 @@ public:
     goal.trajectory = trajectory;
     goal.controller_names = controllers;
 
-    auto goal_handle_future = execute_action_client_->async_send_goal(goal, send_goal_opts);
+    execute_action_client_->async_send_goal(goal, send_goal_opts);
+
     if (!wait)
+    {
+      // Fire-and-forget async mode
       return moveit::core::MoveItErrorCode::SUCCESS;
-
-    // wait until send_goal_opts.result_callback is called
-    while (!done)
-    {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    if (code != rclcpp_action::ResultCode::SUCCEEDED)
+    // ? Wait safely for completion
+    rclcpp::Rate rate(1000);
+    while (!done->load())
+      rate.sleep();
+
+    if (result_code->load() != rclcpp_action::ResultCode::SUCCEEDED)
     {
-      RCLCPP_ERROR_STREAM(logger_, "MoveGroupInterface::execute() failed or timeout reached");
+      RCLCPP_ERROR(logger_, "MoveGroupInterface::execute() failed or aborted");
     }
-    return res->error_code;
+
+    if (!(*result_ptr))
+    {
+      RCLCPP_ERROR(logger_, "No result received from ExecuteTrajectory action");
+      return moveit::core::MoveItErrorCode::FAILURE;
+    }
+
+    return (*result_ptr)->error_code;
   }
 
   double computeCartesianPath(const std::vector<geometry_msgs::msg::Pose>& waypoints, double step,
@@ -1259,6 +1315,7 @@ private:
   std::unique_ptr<moveit_warehouse::ConstraintsStorage> constraints_storage_;
   std::unique_ptr<std::thread> constraints_init_thread_;
   bool initializing_constraints_;
+  std::atomic<bool> is_executing_{false};
 };
 
 MoveGroupInterface::MoveGroupInterface(const rclcpp::Node::SharedPtr& node, const std::string& group_name,
